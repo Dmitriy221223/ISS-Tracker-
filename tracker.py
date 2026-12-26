@@ -34,14 +34,16 @@ def get_position(iss):
     }
 
 # Прогноз ближайшего пролёта
-def next_pass(iss):
+def next_pass(iss, latitude=43.4853, longitude=43.6071):
+    observer = wgs84.latlon(latitude, longitude)
+
     start = ts.now()
     end = ts.from_datetime(
         start.utc_datetime() + timedelta(days=7)
     )
 
     times, events = iss.find_events(
-        city, start, end,
+        observer, start, end,
         altitude_degrees=10
     )
 

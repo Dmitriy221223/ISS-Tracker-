@@ -1,13 +1,19 @@
-import json
-from skyfield.api import load, wgs84
+
 import sys
+import json
+import requests
 import folium
+
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from timezonefinder import TimezoneFinder
+from skyfield.api import load, wgs84
 
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QLabel, QVBoxLayout
+    QApplication, QWidget, QLabel, QVBoxLayout,
+    QLineEdit, QPushButton, QHBoxLayout
 )
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from tracker import load_iss, get_position, next_pass
@@ -17,13 +23,29 @@ class ISSTracker(QWidget):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("ISS Tracker — Нальчик")
         self.resize(1200, 1000)
-
         self.iss = None
         self.pass_time = None
         self.map_ready = False
         self.ts = load.timescale()
+
+        self.settings = QSettings("ISS Tracker", "Settings")
+        self.timezone_finder = TimezoneFinder()
+
+        self.city_name = self.settings.value("city", "Нальчик")
+        self.city_lat = float(
+            self.settings.value("latitude", 43.4853)
+        )
+        self.city_lon = float(
+            self.settings.value("longitude", 43.6071)
+        )
+
+        self.city_timezone = self.get_timezone()
+
+        self.setWindowTitle(
+            f"ISS Tracker — {self.city_name}"
+        )
+
         self.setStyleSheet("""
             QWidget {
                 background-color: #0B1120;
@@ -45,11 +67,42 @@ class ISSTracker(QWidget):
             font-weight: bold;
             color: #FFFFFF;
         """)
-
         layout.addWidget(title)
 
+        self.city_input = QLineEdit()
+        self.city_input.setPlaceholderText("Введите город")
+        self.city_input.setText(self.city_name)
+        self.city_input.setStyleSheet("""
+            background-color: #1E293B;
+            color: white;
+            font-size: 18px;
+            padding: 10px;
+            border-radius: 6px;
+        """)
+
+        self.search_button = QPushButton("Найти")
+        self.search_button.setStyleSheet("""
+            background-color: #2563EB;
+            color: white;
+            font-size: 18px;
+            padding: 10px;
+            border-radius: 6px;
+        """)
+
+        self.search_button.clicked.connect(self.search_city)
+        self.city_input.returnPressed.connect(self.search_city)
+
+        search_layout = QHBoxLayout()
+        search_layout.addWidget(self.city_input)
+        search_layout.addWidget(self.search_button)
+        layout.addLayout(search_layout)
+
+        self.search_status = QLabel("")
+        layout.addWidget(self.search_status)
+
         self.status = QLabel("Подключение к CelesTrak...")
-        self.city = QLabel("Город: Нальчик")
+        self.city = QLabel(f"Город: {self.city_name}")
+        self.local_time = QLabel("Местное время: —")
         self.latitude = QLabel("Широта: —")
         self.longitude = QLabel("Долгота: —")
         self.altitude = QLabel("Высота: —")
@@ -66,6 +119,7 @@ class ISSTracker(QWidget):
         for label in [
             self.status,
             self.city,
+            self.local_time,
             self.latitude,
             self.longitude,
             self.altitude,
@@ -75,29 +129,23 @@ class ISSTracker(QWidget):
         ]:
             layout.addWidget(label)
 
-        # Интерактивная карта Земли
-
         self.map_view = QWebEngineView()
         self.map_view.setMinimumHeight(350)
 
         self.world_map = folium.Map(
-            location=[30, 40],
+            location=[self.city_lat, self.city_lon],
             zoom_start=2,
             tiles="OpenStreetMap"
         )
 
-        # Маркер Нальчика
-
-        folium.Marker(
-            [43.4853, 43.6071],
-            tooltip="Нальчик",
+        self.city_marker = folium.Marker(
+            [self.city_lat, self.city_lon],
+            tooltip=self.city_name,
             icon=folium.Icon(
                 color="green",
                 icon="home"
             )
         ).add_to(self.world_map)
-
-        # Маркер МКС
 
         self.iss_marker = folium.Marker(
             [0, 0],
@@ -128,13 +176,12 @@ class ISSTracker(QWidget):
         self.map_view.loadFinished.connect(
             self.on_map_loaded
         )
+
         self.map_view.setHtml(
             self.world_map.get_root().render()
         )
 
         layout.addWidget(self.map_view, 1)
-
-        # Обновление координат каждые 10 секунд
 
         self.position_timer = QTimer(self)
         self.position_timer.timeout.connect(
@@ -142,15 +189,11 @@ class ISSTracker(QWidget):
         )
         self.position_timer.start(10000)
 
-        # Обратный отсчёт каждую секунду
-
         self.countdown_timer = QTimer(self)
         self.countdown_timer.timeout.connect(
             self.update_countdown
         )
         self.countdown_timer.start(1000)
-
-        # Обновление орбиты каждый час
 
         self.orbit_timer = QTimer(self)
         self.orbit_timer.timeout.connect(
@@ -160,10 +203,113 @@ class ISSTracker(QWidget):
 
         QTimer.singleShot(100, self.refresh_orbit)
 
+    def get_timezone(self):
+        try:
+            name = self.timezone_finder.timezone_at(
+                lat=self.city_lat,
+                lng=self.city_lon
+            )
+            return ZoneInfo(name or "UTC")
+        except Exception:
+            return timezone.utc
+
+    def search_city(self):
+        query = self.city_input.text().strip()
+
+        if not query:
+            self.search_status.setText("Введите название города")
+            return
+
+        self.search_button.setEnabled(False)
+        self.search_status.setText("Поиск города...")
+        QApplication.processEvents()
+
+        try:
+            response = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={
+                    "name": query,
+                    "count": 1,
+                    "language": "ru",
+                    "format": "json"
+                },
+                timeout=10
+            )
+
+            response.raise_for_status()
+            results = response.json().get("results", [])
+
+            if not results:
+                self.search_status.setText("Город не найден")
+                return
+
+            result = results[0]
+
+            self.city_name = result["name"]
+            self.city_lat = float(result["latitude"])
+            self.city_lon = float(result["longitude"])
+
+            self.city_timezone = self.get_timezone()
+
+            self.settings.setValue("city", self.city_name)
+            self.settings.setValue("latitude", self.city_lat)
+            self.settings.setValue("longitude", self.city_lon)
+            self.settings.sync()
+
+            self.city_input.setText(self.city_name)
+            self.city.setText(f"Город: {self.city_name}")
+
+            self.setWindowTitle(
+                f"ISS Tracker — {self.city_name}"
+            )
+
+            country = result.get("country", "")
+
+            self.search_status.setText(
+                f"Найдено: {self.city_name}, {country}"
+            )
+
+            self.search_status.setStyleSheet(
+                "color: #4ADE80;"
+            )
+
+            self.pass_time = None
+            self.update_city_marker()
+            self.update_pass()
+            self.update_countdown()
+
+        except Exception as error:
+            self.search_status.setText("Ошибка поиска города")
+            self.search_status.setStyleSheet(
+                "color: #F87171;"
+            )
+            print(error)
+
+        finally:
+            self.search_button.setEnabled(True)
+
+    def update_city_marker(self):
+        if not self.map_ready:
+            return
+
+        marker = self.city_marker.get_name()
+        map_name = self.world_map.get_name()
+        city_text = json.dumps(self.city_name)
+
+        self.map_view.page().runJavaScript(
+            f"{marker}.setLatLng("
+            f"[{self.city_lat}, {self.city_lon}]);"
+            f"{marker}.unbindTooltip();"
+            f"{marker}.bindTooltip({city_text});"
+            f"{map_name}.panTo("
+            f"[{self.city_lat}, {self.city_lon}]);"
+        )
+
     def on_map_loaded(self, success):
         self.map_ready = success
 
         if success:
+            self.update_city_marker()
             self.update_position()
         else:
             print("Ошибка загрузки карты")
@@ -220,10 +366,9 @@ class ISSTracker(QWidget):
                 f"Скорость: {data['speed']:.2f} км/ч"
             )
 
-            # Перемещение МКС на карте
-
             if self.map_ready:
                 self.update_trajectory()
+
                 marker = self.iss_marker.get_name()
 
                 self.map_view.page().runJavaScript(
@@ -275,35 +420,67 @@ class ISSTracker(QWidget):
             f"{past_name}.setLatLngs({past});"
             f"{future_name}.setLatLngs({future});"
         )
+
     def update_pass(self):
         if self.iss is None:
             return
 
         try:
-            result = next_pass(self.iss)
-
-            self.next_pass_label.setText(
-                f"Ближайший пролёт: {result} (МСК)"
+            result = next_pass(
+                self.iss,
+                self.city_lat,
+                self.city_lon
             )
 
-            self.pass_time = datetime.strptime(
+            if result == "Пролёт не найден":
+                self.pass_time = None
+                self.next_pass_label.setText(
+                    "Ближайший пролёт: не найден"
+                )
+                return
+
+            moscow_time = datetime.strptime(
                 result, "%d.%m.%Y %H:%M:%S"
             ).replace(
                 tzinfo=timezone(timedelta(hours=3))
             )
 
+            self.pass_time = moscow_time.astimezone(
+                timezone.utc
+            )
+
+            local = self.pass_time.astimezone(
+                self.city_timezone
+            )
+
+            formatted = local.strftime(
+                "%d.%m.%Y %H:%M:%S"
+            )
+
+            self.next_pass_label.setText(
+                f"Ближайший пролёт: {formatted}"
+            )
+
         except Exception as error:
             self.pass_time = None
+            self.next_pass_label.setText(
+                "Ближайший пролёт: ошибка расчёта"
+            )
             print(error)
 
     def update_countdown(self):
+        local_now = datetime.now(self.city_timezone)
+
+        self.local_time.setText(
+            "Местное время: "
+            + local_now.strftime("%H:%M:%S %Z")
+        )
+
         if self.pass_time is None:
             self.countdown.setText("До пролёта: —")
             return
 
-        now = datetime.now(
-            timezone(timedelta(hours=3))
-        )
+        now = datetime.now(timezone.utc)
 
         remaining = (
             self.pass_time - now
